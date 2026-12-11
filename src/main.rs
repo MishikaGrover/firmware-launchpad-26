@@ -10,8 +10,11 @@ use embassy_stm32::{
     Config, bind_interrupts, dma, interrupt,
     peripherals::{self},
 };
-use embassy_time::Timer;
 use {defmt_rtt as _, panic_probe as _};
+use embassy_stm32::gpio::{Level, Output, Speed};
+use embassy_stm32::exti::ExtiInput;
+use embassy_stm32::gpio::Pull;
+use embassy_futures::select::{select, Either};
 
 bind_interrupts!(struct ExtiIrqs {
     EXTI9_5 => InterruptHandler<interrupt::typelevel::EXTI9_5>;
@@ -30,7 +33,7 @@ bind_interrupts!(struct AdcIrqs {
 });
 
 #[embassy_executor::main]
-async fn main(spawner: Spawner) {
+async fn main(_spawner: Spawner) {
     // Create a config for STM32F4
     let config = Config::default();
 
@@ -40,23 +43,43 @@ async fn main(spawner: Spawner) {
     // *** FIRMWARE LAUNCHPAD: START HERE! ***
     info!("Welcome to Firmware Launchpad!");
 
-    // TODO: Initialize LED outputs
+    let mut enable_led = Output::new(p.PC8, Level::Low, Speed::Low);
+    let mut speedometer_led = Output::new(p.PC9, Level::Low, Speed::Low);
 
-    // TODO: Initialize button inputs
+    let mut drive_button = ExtiInput::new(
+    p.PA8,
+    p.EXTI8,
+    Pull::Up,
+    ExtiIrqs,
+    );
+
+    let mut brake_button = ExtiInput::new(
+    p.PA9,
+    p.EXTI9,
+    Pull::Up,
+    ExtiIrqs,
+    );
 
     // Init IWDG
-    let mut alt = false;
 
     // Loop for petting IWDG
     loop {
-        if !alt {
-            info!(".");
-        } else {
-            info!("..");
+    match select(
+        drive_button.wait_for_falling_edge(),
+        brake_button.wait_for_falling_edge(),
+    )
+    .await
+    {
+        Either::First(()) => {
+            enable_led.toggle();
+            info!("Drive button pressed");
         }
-        alt = !alt;
-        Timer::after_millis(100).await;
+        Either::Second(()) => {
+            speedometer_led.toggle();
+            info!("Brake button pressed");
+        }
     }
+}
 }
 
 #[exception]
