@@ -1,8 +1,13 @@
+
 use crate::button::{BUTTON_SIGNAL, ButtonType};
 use crate::potentiometer::POTENTIOMETER_SIGNAL;
+use crate::temp::TEMPERATURE_SIGNAL;
 use defmt::info;
-use embassy_futures::select::{Either, select};
-use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
+use embassy_futures::select::{select3, Either3};
+use embassy_sync::{
+    blocking_mutex::raw::CriticalSectionRawMutex,
+    signal::Signal,
+};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum CarDirection {
@@ -20,10 +25,15 @@ enum Gear {
 
 pub static VELOCITY_SIGNAL: Signal<CriticalSectionRawMutex, i32> = Signal::new();
 
+const MAX_TEMPERATURE: f32 = 35.0;
+
+pub static FAULT_SIGNAL: Signal<CriticalSectionRawMutex, bool> = Signal::new();
+
 pub struct Minicar {
     velocity: i32,
     gear: Gear,
     direction: CarDirection,
+    faulted: bool,
 }
 
 impl Minicar {
@@ -32,6 +42,7 @@ impl Minicar {
             velocity: 0,
             gear: Gear::Gear1,
             direction: CarDirection::Forward,
+            faulted: false,
         }
     }
 
@@ -79,6 +90,14 @@ impl Minicar {
 
         self.velocity = -self.velocity;
     }
+
+    fn set_fault(&mut self, faulted: bool) {
+        self.faulted = faulted;
+
+        if faulted {
+            self.velocity = 0;
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -86,20 +105,43 @@ pub async fn state_machine_task() {
     let mut minicar = Minicar::new();
 
     loop {
-        match select(BUTTON_SIGNAL.wait(), POTENTIOMETER_SIGNAL.wait()).await {
-            Either::First(button) => {
-                match button {
-                    ButtonType::Direction => minicar.change_direction(),
-                    ButtonType::Accelerate => minicar.accelerate(),
-                    ButtonType::Brake => minicar.brake(),
+        match select3(
+            BUTTON_SIGNAL.wait(),
+            POTENTIOMETER_SIGNAL.wait(),
+            TEMPERATURE_SIGNAL.wait(),
+        )
+        .await
+        {
+            Either3::First(button) => {
+                if !minicar.faulted {
+                    match button {
+                        ButtonType::Direction => minicar.change_direction(),
+                        ButtonType::Accelerate => minicar.accelerate(),
+                        ButtonType::Brake => minicar.brake(),
+                    }
                 }
 
                 info!("Velocity: {} m/s", minicar.velocity);
-                VELOCITY_SIGNAL.signal(minicar.velocity);
             }
-            Either::Second(percentage) => {
+
+            Either3::Second(percentage) => {
                 minicar.update_gear(percentage);
             }
+
+            Either3::Third(temperature) => {
+                let faulted = temperature > MAX_TEMPERATURE;
+
+                minicar.set_fault(faulted);
+                FAULT_SIGNAL.signal(faulted);
+
+                if faulted {
+                    info!("Temperature fault! Car stopped.");
+                } else {
+                    info!("Temperature normal. Fault cleared.");
+                }
+            }
         }
+
+        VELOCITY_SIGNAL.signal(minicar.velocity);
     }
 }

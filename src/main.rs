@@ -1,3 +1,4 @@
+
 #![no_std]
 #![no_main]
 
@@ -15,6 +16,8 @@ use embassy_stm32::adc::{Adc, AdcChannel, CONTINUOUS, Exten, SampleTime};
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::exti::InterruptHandler;
 use embassy_stm32::gpio::{Level, Output, Pull, Speed};
+use embassy_stm32::i2c::{self, I2c};
+use embassy_stm32::time::Hertz;
 use embassy_stm32::{
     Config, bind_interrupts, dma, interrupt,
     peripherals::{self},
@@ -57,6 +60,19 @@ async fn main(spawner: Spawner) {
         Exten::DISABLED,
     );
 
+    let mut i2c_config = i2c::Config::default();
+    i2c_config.frequency = Hertz::khz(100);
+
+    let i2c = I2c::new(
+    p.I2C2,
+    p.PB10,
+    p.PB11,
+    p.DMA1_CH7,
+    p.DMA1_CH2,
+    I2cIrqs,
+    i2c_config,
+    );
+
     let enable_led = Output::new(p.PC4, Level::Low, Speed::Low);
     let speedometer_led = Output::new(p.PC5, Level::Low, Speed::Low);
 
@@ -64,11 +80,11 @@ async fn main(spawner: Spawner) {
     let accel_button = ExtiInput::new(p.PA8, p.EXTI8, Pull::Up, ExtiIrqs);
     let brake_button = ExtiInput::new(p.PA9, p.EXTI9, Pull::Up, ExtiIrqs);
 
-    spawner.spawn(button::button_task(dir_button, accel_button, brake_button).unwrap());
+    spawner.spawn(temp::temp_task(i2c).unwrap());
 
+    spawner.spawn(button::button_task(dir_button, accel_button, brake_button).unwrap());
     spawner.spawn(potentiometer::potentiometer_task(adc).unwrap());
     spawner.spawn(minicar::state_machine_task().unwrap());
-
     spawner.spawn(led::led_task(enable_led, speedometer_led).unwrap());
 
     core::future::pending::<()>().await;
