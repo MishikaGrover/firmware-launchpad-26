@@ -1,20 +1,26 @@
 #![no_std]
 #![no_main]
 
+mod button;
+mod led;
+mod minicar;
+mod potentiometer;
+mod temp;
+
 use cortex_m::peripheral::SCB;
 use cortex_m_rt::{ExceptionFrame, exception};
 use defmt::info;
 use embassy_executor::Spawner;
+use embassy_stm32::adc::{Adc, AdcChannel, CONTINUOUS, Exten, SampleTime};
+use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::exti::InterruptHandler;
+use embassy_stm32::gpio::{Level, Output, Pull, Speed};
 use embassy_stm32::{
     Config, bind_interrupts, dma, interrupt,
     peripherals::{self},
 };
+use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
-use embassy_stm32::gpio::{Level, Output, Speed};
-use embassy_stm32::exti::ExtiInput;
-use embassy_stm32::gpio::Pull;
-use embassy_futures::select::{select, Either};
 
 bind_interrupts!(struct ExtiIrqs {
     EXTI9_5 => InterruptHandler<interrupt::typelevel::EXTI9_5>;
@@ -32,57 +38,43 @@ bind_interrupts!(struct AdcIrqs {
     DMA2_STREAM0 => dma::InterruptHandler<peripherals::DMA2_CH0>;
 });
 
+static ADC_DMA_BUF: StaticCell<[u16; 32]> = StaticCell::new();
+
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) {
-    // Create a config for STM32F4
-    let config = Config::default();
+async fn main(spawner: Spawner) {
+    let p = embassy_stm32::init(Config::default());
 
-    // intialize peripherals
-    let p = embassy_stm32::init(config);
-
-    // *** FIRMWARE LAUNCHPAD: START HERE! ***
     info!("Welcome to Firmware Launchpad!");
 
-    let mut enable_led = Output::new(p.PC8, Level::Low, Speed::Low);
-    let mut speedometer_led = Output::new(p.PC9, Level::Low, Speed::Low);
+    let adc_dma_buf = ADC_DMA_BUF.init([0u16; 32]);
 
-    let mut drive_button = ExtiInput::new(
-    p.PA8,
-    p.EXTI8,
-    Pull::Up,
-    ExtiIrqs,
+    let adc = Adc::new(p.ADC1).into_ring_buffered(
+        p.DMA2_CH0,
+        adc_dma_buf,
+        AdcIrqs,
+        [(p.PA3.degrade_adc(), SampleTime::CYCLES144)].into_iter(),
+        CONTINUOUS,
+        Exten::DISABLED,
     );
 
-    let mut brake_button = ExtiInput::new(
-    p.PA9,
-    p.EXTI9,
-    Pull::Up,
-    ExtiIrqs,
-    );
+    let enable_led = Output::new(p.PC4, Level::Low, Speed::Low);
+    let speedometer_led = Output::new(p.PC5, Level::Low, Speed::Low);
 
-    // Init IWDG
+    let dir_button = ExtiInput::new(p.PA10, p.EXTI10, Pull::Up, ExtiIrqs);
+    let accel_button = ExtiInput::new(p.PA8, p.EXTI8, Pull::Up, ExtiIrqs);
+    let brake_button = ExtiInput::new(p.PA9, p.EXTI9, Pull::Up, ExtiIrqs);
 
-    // Loop for petting IWDG
-    loop {
-    match select(
-        drive_button.wait_for_falling_edge(),
-        brake_button.wait_for_falling_edge(),
-    )
-    .await
-    {
-        Either::First(()) => {
-            enable_led.toggle();
-            info!("Drive button pressed");
-        }
-        Either::Second(()) => {
-            speedometer_led.toggle();
-            info!("Brake button pressed");
-        }
-    }
-}
+    spawner.spawn(button::button_task(dir_button, accel_button, brake_button).unwrap());
+
+    spawner.spawn(potentiometer::potentiometer_task(adc).unwrap());
+    spawner.spawn(minicar::state_machine_task().unwrap());
+
+    spawner.spawn(led::led_task(enable_led, speedometer_led).unwrap());
+
+    core::future::pending::<()>().await;
 }
 
 #[exception]
 unsafe fn HardFault(_info: &ExceptionFrame) -> ! {
-    SCB::sys_reset(); // reset STM
+    SCB::sys_reset();
 }
